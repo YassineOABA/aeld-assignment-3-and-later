@@ -13,18 +13,29 @@
 
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/slab.h>
 #include <linux/printk.h>
 #include <linux/types.h>
 #include <linux/cdev.h>
 #include <linux/fs.h> // file_operations
+#include <linux/errno.h>
 #include "aesdchar.h"
+
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
 
-MODULE_AUTHOR("Your Name Here"); /** TODO: fill in your name **/
+MODULE_AUTHOR("Yassine Ouled Ahmed"); /** TODO: fill in your name **/
 MODULE_LICENSE("Dual BSD/GPL");
 
 struct aesd_dev aesd_device;
+
+int aesd_open(struct inode *inode, struct file *filp);
+int aesd_release(struct inode *inode, struct file *filp);
+ssize_t aesd_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
+ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
+static int aesd_setup_cdev(struct aesd_dev *dev);
+int aesd_init_module(void);
+void aesd_cleanup_module(void);
 
 int aesd_open(struct inode *inode, struct file *filp)
 {
@@ -32,6 +43,10 @@ int aesd_open(struct inode *inode, struct file *filp)
     /**
      * TODO: handle open
      */
+    struct aesd_dev* dev;
+    dev = container_of(inode->i_cdev, struct aesd_dev, cdev);
+    filp->private_data = dev;
+
     return 0;
 }
 
@@ -41,30 +56,150 @@ int aesd_release(struct inode *inode, struct file *filp)
     /**
      * TODO: handle release
      */
+    filp->private_data = NULL;
     return 0;
 }
 
 ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
                 loff_t *f_pos)
 {
-    ssize_t retval = 0;
+    ssize_t retval;
+    size_t entry_offset_byte_rtn;
+    size_t bytes_available;
+    size_t bytes_to_copy;
+    size_t remaining;
+    size_t total_bytes = 0;
+    unsigned long uncopied;
+    struct aesd_buffer_entry * entry;
+    struct aesd_dev *dev;
+
     PDEBUG("read %zu bytes with offset %lld",count,*f_pos);
     /**
      * TODO: handle read
      */
+    if(!filp || !buf || !f_pos || *f_pos < 0){
+        return -EINVAL;
+    }
+    
+    if(!filp->private_data){
+        return -EFAULT;
+    }
+ 
+    if(count == 0){
+        return 0;
+    }
+
+    dev = filp->private_data;
+
+    if (mutex_lock_interruptible(&dev->lock)){
+        return -ERESTARTSYS;
+    }
+    
+    while(total_bytes < count){
+        entry = aesd_circular_buffer_find_entry_offset_for_fpos(&dev->buffer,(size_t)*f_pos, &entry_offset_byte_rtn);
+        PDEBUG("Entry: %lu, entry_offset_byte_rtn: %lu", entry, entry_offset_byte_rtn); 
+        if(!entry){
+            break;
+        }
+
+        if(entry_offset_byte_rtn >= entry->size){
+            retval = -EIO;
+            goto out_unlock;
+        }
+        
+        bytes_available = entry->size - entry_offset_byte_rtn;
+        remaining = count - total_bytes;
+        bytes_to_copy = (remaining < bytes_available) ? remaining : bytes_available;
+        PDEBUG("count: %ld, bytes_available: %ld, remaining: %ld, total_bytes: %ld", count, bytes_available, remaining, total_bytes); 
+        uncopied = copy_to_user(buf, entry->buffptr + entry_offset_byte_rtn, bytes_to_copy);
+        if(uncopied != 0){
+            retval = -EFAULT;
+            goto out_unlock;
+        }
+
+        buf += bytes_to_copy;
+        *f_pos += bytes_to_copy;
+        total_bytes += bytes_to_copy;
+    }
+    
+    retval =  (ssize_t)total_bytes;
+   
+out_unlock:
+    mutex_unlock(&dev->lock);
+         
     return retval;
 }
 
 ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
                 loff_t *f_pos)
 {
-    ssize_t retval = -ENOMEM;
+    ssize_t retval;
+    char *new_buf;
+    size_t new_size;
+    unsigned long uncopied;
+    struct aesd_dev *dev;
+
     PDEBUG("write %zu bytes with offset %lld",count,*f_pos);
     /**
      * TODO: handle write
      */
+    
+    if(!filp || !buf || !f_pos){
+        return -EINVAL;
+    }
+
+    if(!filp->private_data){
+        return -EFAULT;
+    }
+
+    if(count == 0){
+        return 0;
+    }
+    
+    dev = filp->private_data;
+
+    if (mutex_lock_interruptible(&dev->lock)){
+        return -ERESTARTSYS;
+    }
+
+    new_size = dev->entry.size + count;
+
+    if(dev->entry.buffptr == NULL){
+        new_buf = kmalloc(new_size * sizeof(char), GFP_KERNEL);
+    }else{
+        new_buf = krealloc(dev->entry.buffptr, new_size * sizeof(char), GFP_KERNEL);
+    }
+
+    if(new_buf == NULL){
+        retval = -ENOMEM;
+        goto out_unlock;
+    }
+    
+    dev->entry.buffptr = new_buf;
+
+    uncopied = copy_from_user((void *)(dev->entry.buffptr + dev->entry.size), buf, count);
+    if(uncopied != 0){
+        retval = -EFAULT;
+        goto out_unlock;
+    }
+
+    dev->entry.size = new_size;
+
+    if(dev->entry.buffptr[dev->entry.size - 1] == '\n'){
+        PDEBUG("New emtry inserted into circular buffer");
+        aesd_circular_buffer_add_entry(&dev->buffer, &dev->entry);
+        dev->entry.buffptr = NULL;
+        dev->entry.size = 0;
+    }
+    
+    retval = count;
+
+out_unlock:
+    mutex_unlock(&dev->lock);
+
     return retval;
 }
+
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
@@ -87,8 +222,6 @@ static int aesd_setup_cdev(struct aesd_dev *dev)
     return err;
 }
 
-
-
 int aesd_init_module(void)
 {
     dev_t dev = 0;
@@ -105,30 +238,46 @@ int aesd_init_module(void)
     /**
      * TODO: initialize the AESD specific portion of the device
      */
-
+    aesd_circular_buffer_init(&aesd_device.buffer);
+    mutex_init(&aesd_device.lock);
     result = aesd_setup_cdev(&aesd_device);
-
     if( result ) {
         unregister_chrdev_region(dev, 1);
     }
-    return result;
 
+    return result;
 }
 
 void aesd_cleanup_module(void)
 {
+    uint8_t index;
+    struct aesd_buffer_entry *entry;
+    struct aesd_dev *dev = &aesd_device;
     dev_t devno = MKDEV(aesd_major, aesd_minor);
 
-    cdev_del(&aesd_device.cdev);
+    cdev_del(&dev->cdev);
 
     /**
      * TODO: cleanup AESD specific poritions here as necessary
      */
+    mutex_lock(&dev->lock);
 
+    if(dev->entry.buffptr){
+        kfree(dev->entry.buffptr);        
+        dev->entry.buffptr = NULL;
+        dev->entry.size = 0;
+    }
+
+    AESD_CIRCULAR_BUFFER_FOREACH(entry,&dev->buffer,index) {
+        kfree(entry->buffptr);
+        entry->buffptr = NULL;
+        entry->size = 0;
+    }
+    
+    mutex_unlock(&dev->lock); 
+    
     unregister_chrdev_region(devno, 1);
 }
-
-
 
 module_init(aesd_init_module);
 module_exit(aesd_cleanup_module);

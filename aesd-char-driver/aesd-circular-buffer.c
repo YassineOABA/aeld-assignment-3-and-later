@@ -1,6 +1,6 @@
 /**:
  * @file aesd-circular-buffer.c
- * @brief Functions and data related to a circular buffer imlementation
+ * @brief Functions and data related to a circular buffer implementation
  *
  * @author Dan Walkes
  * @date 2020-03-01
@@ -10,6 +10,7 @@
 
 #ifdef __KERNEL__
 #include <linux/string.h>
+#include <linux/slab.h>
 #else
 #include <string.h>
 #endif
@@ -71,14 +72,21 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(
 */
 void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
 {
+    size_t max_entries = AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+
     if (!buffer || !add_entry) {
         return;
     }
-
-    size_t max_entries = AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    
+    if (buffer->full && buffer->entry[buffer->in_offs].buffptr) {
+        kfree(buffer->entry[buffer->in_offs].buffptr);
+        buffer->entry[buffer->in_offs].buffptr = NULL;
+        buffer->entry[buffer->in_offs].size = 0;
+    }
+    
     buffer->entry[buffer->in_offs] = *add_entry;
     buffer->in_offs = (buffer->in_offs + 1) % max_entries;
-
+    
     if (buffer->full) {
         buffer->out_offs = (buffer->out_offs + 1) % max_entries;
     } else if (buffer->in_offs == buffer->out_offs) {
