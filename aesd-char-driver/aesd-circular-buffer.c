@@ -13,8 +13,10 @@
 #include <linux/slab.h>
 #define AESD_FREE(ptr) kfree(ptr)
 #else
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
-#define AESD_FREE(ptr) free(ptr)
+#define AESD_FREE(ptr) free((void *)(uintptr_t)(ptr))
 #endif
 
 #include "aesd-circular-buffer.h"
