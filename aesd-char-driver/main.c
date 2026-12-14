@@ -187,6 +187,12 @@ ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
 
     if(dev->entry.buffptr[dev->entry.size - 1] == '\n'){
         PDEBUG("New emtry inserted into circular buffer");
+        if (dev->buffer.full && dev->buffer.entry[dev->buffer.in_offs].buffptr) {
+            kfree(dev->buffer.entry[dev->buffer.in_offs].buffptr);
+            dev->buffer.entry[dev->buffer.in_offs].buffptr = NULL;
+            dev->buffer.entry[dev->buffer.in_offs].size = 0;
+
+        }
         aesd_circular_buffer_add_entry(&dev->buffer, &dev->entry);
         dev->entry.buffptr = NULL;
         dev->entry.size = 0;
