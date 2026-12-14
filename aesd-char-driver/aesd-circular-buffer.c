@@ -11,8 +11,10 @@
 #ifdef __KERNEL__
 #include <linux/string.h>
 #include <linux/slab.h>
+#define AESD_FREE(ptr) kfree(ptr)
 #else
 #include <string.h>
+#define AESD_FREE(ptr) free(ptr)
 #endif
 
 #include "aesd-circular-buffer.h"
@@ -79,7 +81,7 @@ void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const s
     }
     
     if (buffer->full && buffer->entry[buffer->in_offs].buffptr) {
-        kfree(buffer->entry[buffer->in_offs].buffptr);
+        AESD_FREE(buffer->entry[buffer->in_offs].buffptr);
         buffer->entry[buffer->in_offs].buffptr = NULL;
         buffer->entry[buffer->in_offs].size = 0;
     }
