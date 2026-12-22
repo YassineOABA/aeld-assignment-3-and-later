@@ -5,9 +5,11 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -19,6 +21,10 @@
 #define USE_AESD_CHAR_DEVICE 1
 #endif
 
+#if (USE_AESD_CHAR_DEVICE == 1)
+#include "../aesd-char-driver/aesd_ioctl.h"
+#endif
+
 #define PORT_STR "9000"
 #define INITIAL_BUF_SIZE 1024
 
@@ -26,10 +32,7 @@
     #define DATA_FILE "/dev/aesdchar"
 #else
     #define DATA_FILE "/var/tmp/aesdsocketdata"
-#endif
-
-#if (USE_AESD_CHAR_DEVICE != 1)
-#define TIMESTAMP_INTERVAL_SEC 10
+    #define TIMESTAMP_INTERVAL_SEC 10
 #endif
 
 volatile sig_atomic_t g_caught_signal = 0;
@@ -111,6 +114,66 @@ static bool send_all(int sockfd, const char *buf, size_t len) {
     }
     return true;
 }
+
+#if (USE_AESD_CHAR_DEVICE == 1)
+static bool parse_seekto_command(const char *buf, size_t len, struct aesd_seekto *seekto) {
+    static const char prefix[] = "AESDCHAR_IOCSEEKTO:";
+    const size_t prefix_len = sizeof(prefix) - 1;
+
+    if (len <= prefix_len + 3 || strncmp(buf, prefix, prefix_len) != 0) {
+        return false;
+    }
+
+    const char *p = buf + prefix_len;
+    char *endptr = NULL;
+    errno = 0;
+    unsigned long cmd = strtoul(p, &endptr, 10);
+    if (errno != 0 || endptr == p || *endptr != ',') {
+        return false;
+    }
+
+    p = endptr + 1;
+    errno = 0;
+    unsigned long off = strtoul(p, &endptr, 10);
+    if (errno != 0 || endptr == p) {
+        return false;
+    }
+
+    if (!(*endptr == '\n' && (size_t)(endptr - buf) == len - 1)) {
+        return false;
+    }
+
+    if (cmd > UINT32_MAX || off > UINT32_MAX) {
+        return false;
+    }
+
+    seekto->write_cmd = (uint32_t)cmd;
+    seekto->write_cmd_offset = (uint32_t)off;
+    return true;
+}
+
+static bool send_device_from_fd(int fd, int client_sockfd) {
+    char rbuf[INITIAL_BUF_SIZE];
+
+    while (!g_caught_signal) {
+        ssize_t r = read(fd, rbuf, sizeof(rbuf));
+        if (r < 0) {
+            if (errno == EINTR && !g_caught_signal) {
+                continue;
+            }
+            syslog(LOG_ERR, "read failed from %s: %s", DATA_FILE, strerror(errno));
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        if (!send_all(client_sockfd, rbuf, (size_t)r)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 #if (USE_AESD_CHAR_DEVICE != 1)
 static void *timestamp_thread_func(void *arg) {
@@ -230,12 +293,11 @@ static void *client_thread_func(void *arg) {
                         close(eoffd);
                     }
 #else
-                    FILE * eoffd = fopen(DATA_FILE, "a+");
+                    FILE *eoffd = fopen(DATA_FILE, "a+");
                     if (eoffd != NULL) {
                         fwrite(buffer, 1, currentlength, eoffd);
                         fflush(eoffd);
                         fclose(eoffd);
-                        eoffd = NULL;
                     } else {
                         syslog(LOG_ERR, "fopen failed on EOF: %s", strerror(errno));
                         io_error = true;
@@ -251,39 +313,92 @@ static void *client_thread_func(void *arg) {
         buffer[currentlength] = '\0';
 
         if (buffer[currentlength - 1] == '\n') {
+#if (USE_AESD_CHAR_DEVICE == 1)
+            struct aesd_seekto seekto;
+            if (parse_seekto_command(buffer, currentlength, &seekto)) {
+                if (pthread_mutex_lock(node->file_mutex) != 0) {
+                    syslog(LOG_ERR, "pthread_mutex_lock failed");
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                int fd = open(DATA_FILE, O_RDWR);
+                if (fd < 0) {
+                    syslog(LOG_ERR, "open O_RDWR failed for %s: %s", DATA_FILE, strerror(errno));
+                    pthread_mutex_unlock(node->file_mutex);
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                if (ioctl(fd, AESDCHAR_IOCSEEKTO, &seekto) != 0) {
+                    syslog(LOG_ERR, "ioctl AESDCHAR_IOCSEEKTO failed: %s", strerror(errno));
+                    close(fd);
+                    pthread_mutex_unlock(node->file_mutex);
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                if (!send_device_from_fd(fd, node->client_sockfd)) {
+                    io_error = true;
+                }
+
+                close(fd);
+                pthread_mutex_unlock(node->file_mutex);
+            } else {
+                if (pthread_mutex_lock(node->file_mutex) != 0) {
+                    syslog(LOG_ERR, "pthread_mutex_lock failed");
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                int wfd = open(DATA_FILE, O_WRONLY | O_APPEND);
+                if (wfd < 0) {
+                    syslog(LOG_ERR, "open failed for %s: %s", DATA_FILE, strerror(errno));
+                    pthread_mutex_unlock(node->file_mutex);
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                size_t total_written = 0;
+                while (total_written < currentlength) {
+                    ssize_t w = write(wfd, buffer + total_written, currentlength - total_written);
+                    if (w < 0) {
+                        if (errno == EINTR && !g_caught_signal) {
+                            continue;
+                        }
+                        syslog(LOG_ERR, "write failed to %s: %s", DATA_FILE, strerror(errno));
+                        close(wfd);
+                        pthread_mutex_unlock(node->file_mutex);
+                        io_error = true;
+                        goto cleanup;
+                    }
+                    total_written += (size_t)w;
+                }
+                close(wfd);
+
+                int rfd = open(DATA_FILE, O_RDONLY);
+                if (rfd < 0) {
+                    syslog(LOG_ERR, "open failed for read %s: %s", DATA_FILE, strerror(errno));
+                    pthread_mutex_unlock(node->file_mutex);
+                    io_error = true;
+                    goto cleanup;
+                }
+
+                if (!send_device_from_fd(rfd, node->client_sockfd)) {
+                    io_error = true;
+                }
+
+                close(rfd);
+                pthread_mutex_unlock(node->file_mutex);
+            }
+#else
             if (pthread_mutex_lock(node->file_mutex) != 0) {
                 syslog(LOG_ERR, "pthread_mutex_lock failed");
                 io_error = true;
                 goto cleanup;
             }
-            
-#if (USE_AESD_CHAR_DEVICE == 1)            
-            int wfd = open(DATA_FILE, O_WRONLY | O_APPEND);
-            if(wfd < 0){
-                syslog(LOG_ERR, "open failed for %s: %s", DATA_FILE, strerror(errno));  
-                pthread_mutex_unlock(node->file_mutex);
-                io_error = true;
-                goto cleanup;
-            }
-            
-            size_t total_written = 0;
-            while(total_written < currentlength){
-                ssize_t w = write(wfd, buffer + total_written, currentlength - total_written);
-                if(w < 0){
-                    if (errno == EINTR && !g_caught_signal) {
-                        continue;
-                    }      
-                    syslog(LOG_ERR, "write failed to %s: %s", DATA_FILE, strerror(errno));
-                    close(wfd);
-                    pthread_mutex_unlock(node->file_mutex);
-                    io_error = true;
-                    goto cleanup;
-                }
-                total_written += (size_t)w;
-            }
-            close(wfd); 
-#else
-            FILE * wfd = fopen(DATA_FILE, "a+");
+
+            FILE *wfd = fopen(DATA_FILE, "a+");
             if (wfd == NULL) {
                 syslog(LOG_ERR, "fopen failed for append: %s", strerror(errno));
                 pthread_mutex_unlock(node->file_mutex);
@@ -294,44 +409,13 @@ static void *client_thread_func(void *arg) {
             if (fwrite(buffer, 1, currentlength, wfd) != currentlength) {
                 syslog(LOG_ERR, "fwrite failed");
                 fclose(wfd);
-                wfd = NULL;
                 pthread_mutex_unlock(node->file_mutex);
                 io_error = true;
                 goto cleanup;
             }
             fflush(wfd);
             fclose(wfd);
-#endif
 
-#if (USE_AESD_CHAR_DEVICE == 1)
-            int rfd = open(DATA_FILE, O_RDONLY);
-            if (rfd < 0) {
-                syslog(LOG_ERR, "open failed for read %s: %s", DATA_FILE, strerror(errno));
-                pthread_mutex_unlock(node->file_mutex);
-                io_error = true;
-                goto cleanup;
-            }
-            char rbuf[INITIAL_BUF_SIZE];
-            while (!g_caught_signal) {
-                ssize_t r = read(rfd, rbuf, sizeof(rbuf));
-                if (r < 0) {
-                    if (errno == EINTR && !g_caught_signal) {
-                        continue;
-                    }
-                    syslog(LOG_ERR, "read failed from %s: %s", DATA_FILE, strerror(errno));
-                    io_error = true;
-                    break;
-                }
-                if (r == 0) {
-                    break;
-                }
-                if (!send_all(node->client_sockfd, rbuf, (size_t)r)) {
-                    io_error = true;
-                    break;
-                }
-            }
-            close(rfd);
-#else
             FILE *rfd = fopen(DATA_FILE, "r");
             if (rfd == NULL) {
                 syslog(LOG_ERR, "fopen failed for read: %s", strerror(errno));
@@ -350,8 +434,8 @@ static void *client_thread_func(void *arg) {
             }
 
             fclose(rfd);
-#endif
             pthread_mutex_unlock(node->file_mutex);
+#endif
 
             shutdown(node->client_sockfd, SHUT_WR);
             currentlength = 0;
@@ -543,7 +627,7 @@ int main(int argc, char **argv) {
         g_srvsockfd = -1;
     }
 
-#if (USE_AESD_CHAR_DEVICE != 1)  
+#if (USE_AESD_CHAR_DEVICE != 1)
     remove(DATA_FILE);
 #endif
 

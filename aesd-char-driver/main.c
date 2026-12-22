@@ -20,6 +20,7 @@
 #include <linux/fs.h> // file_operations
 #include <linux/errno.h>
 #include "aesdchar.h"
+#include "aesd_ioctl.h"
 
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
@@ -206,12 +207,143 @@ out_unlock:
     return retval;
 }
 
+static size_t aesd_circular_buffer_total_size(struct aesd_circular_buffer *buffer)
+{
+    uint8_t index;
+    struct aesd_buffer_entry *entry;
+    size_t total = 0;
+
+    AESD_CIRCULAR_BUFFER_FOREACH(entry, buffer, index) {
+        total += entry->size;
+    }
+
+    return total;
+}
+
+loff_t aesd_llseek(struct file *filp, loff_t off, int whence)
+{
+    struct aesd_dev *dev;
+    loff_t total_size;
+    loff_t newpos;
+
+    if (!filp || !filp->private_data) {
+        return -EINVAL;
+    }
+
+    dev = filp->private_data;
+
+    if (mutex_lock_interruptible(&dev->lock)) {
+        return -ERESTARTSYS;
+    }
+
+    total_size = (loff_t)aesd_circular_buffer_total_size(&dev->buffer);
+
+    switch (whence) {
+    case SEEK_SET:
+        newpos = off;
+        break;
+    case SEEK_CUR:
+        newpos = filp->f_pos + off;
+        break;
+    case SEEK_END:
+        newpos = total_size + off;
+        break;
+    default:
+        mutex_unlock(&dev->lock);
+        return -EINVAL;
+    }
+
+    if (newpos < 0 || newpos > total_size) {
+        mutex_unlock(&dev->lock);
+        return -EINVAL;
+    }
+
+    filp->f_pos = newpos;
+    mutex_unlock(&dev->lock);
+    return newpos;
+}
+
+static size_t aesd_circular_buffer_entry_count(struct aesd_circular_buffer *buffer)
+{
+    size_t max_entries = AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+
+    if (buffer->full) {
+        return max_entries;
+    }
+    if (buffer->in_offs >= buffer->out_offs) {
+        return buffer->in_offs - buffer->out_offs;
+    }
+    return max_entries - buffer->out_offs + buffer->in_offs;
+}
+
+static long aesd_adjust_file_offset(struct file *filp,
+                                    unsigned int write_cmd,
+                                    unsigned int write_cmd_offset)
+{
+    struct aesd_dev *dev = filp->private_data;
+    size_t entry_count;
+    size_t max_entries = AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    size_t cmd_idx;
+    size_t i;
+    loff_t new_pos = 0;
+    long retval = 0;
+
+    if (mutex_lock_interruptible(&dev->lock)) {
+        return -ERESTARTSYS;
+    }
+
+    entry_count = aesd_circular_buffer_entry_count(&dev->buffer);
+    if (write_cmd >= entry_count) {
+        retval = -EINVAL;
+        goto out_unlock;
+    }
+
+    cmd_idx = (dev->buffer.out_offs + write_cmd) % max_entries;
+    if (write_cmd_offset >= dev->buffer.entry[cmd_idx].size) {
+        retval = -EINVAL;
+        goto out_unlock;
+    }
+
+    for (i = 0; i < write_cmd; i++) {
+        size_t idx = (dev->buffer.out_offs + i) % max_entries;
+        new_pos += (loff_t)dev->buffer.entry[idx].size;
+    }
+    new_pos += (loff_t)write_cmd_offset;
+
+    filp->f_pos = new_pos;
+
+out_unlock:
+    mutex_unlock(&dev->lock);
+    return retval;
+}
+
+long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+    struct aesd_seekto seekto;
+
+    if (!filp || !filp->private_data) {
+        return -EINVAL;
+    }
+
+    switch (cmd) {
+    case AESDCHAR_IOCSEEKTO:
+        if (copy_from_user(&seekto, (const struct aesd_seekto __user *)arg, sizeof(seekto))) {
+            return -EFAULT;
+        }
+        return aesd_adjust_file_offset(filp, seekto.write_cmd, seekto.write_cmd_offset);
+    default:
+        return -ENOTTY;
+    }
+}
+
 struct file_operations aesd_fops = {
-    .owner =    THIS_MODULE,
-    .read =     aesd_read,
-    .write =    aesd_write,
-    .open =     aesd_open,
-    .release =  aesd_release,
+    .owner = THIS_MODULE,
+    .llseek = aesd_llseek,
+    .read = aesd_read,
+    .write = aesd_write,
+    .unlocked_ioctl = aesd_ioctl,
+    .open = aesd_open,
+    .release = aesd_release,
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
